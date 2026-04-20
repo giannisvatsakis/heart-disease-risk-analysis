@@ -1,0 +1,827 @@
+---
+title: "Heart Disease Prediction: A Statistical and Machine Learning Analysis"
+author: "Giannis Vatsakis"
+output:
+  html_document:
+    theme: simplex
+    toc: TRUE
+    toc_float: TRUE
+    df_print: "kable"
+editor_options:
+  chunk_output_type: console
+---
+
+# 1. Introduction
+
+Cardiovascular disease remains one of the leading causes of mortality worldwide, making early and accurate prediction a critical goal in medical research and healthcare analytics. This project applies statistical inference and machine learning techniques to identify the key risk factors associated with heart disease and to develop predictive models capable of distinguishing between patients with and without the condition.
+
+The analysis combines exploratory data analysis, hypothesis testing, and three classification models — Logistic Regression, Decision Tree, and Random Forest — evaluated through a comprehensive set of performance metrics.
+
+---
+
+
+
+# 2. Load Libraries
+
+```{r setup, message=FALSE, warning=FALSE}
+
+library(tidyverse)    # data manipulation and visualization
+library(caret)        # model training and evaluation
+library(car)          # VIF diagnostics
+library(pROC)         # ROC curves and AUC
+library(rpart)        # decision tree
+library(rpart.plot)   # decision tree visualization
+library(randomForest) # random forest
+library(reshape2)     # correlation matrix melting
+library(rcompanion)   # Cramér's V 
+
+```
+
+---
+
+
+
+# 3. Load & Inspect Data
+
+```{r load-data}
+
+heart_data <- read.csv("data/heart_disease_uci.csv")
+
+head(heart_data)
+str(heart_data)
+summary(heart_data)
+dim(heart_data)
+colSums(is.na(heart_data))
+
+```
+
+---
+
+## 3.1: Variable Descriptions
+
+**Target Variable:**
+
+- **num** — Heart disease indicator (will be re-coded to 0 = no heart disease, 1 = heart disease).
+
+**Continuous Variables:**
+
+- **age** — Age of the patient in years.
+- **trestbps** — Resting blood pressure in mmHg at the time of hospital admission.
+- **chol** — Serum cholesterol level in mg/dl.
+- **thalch** — Maximum heart rate achieved during exercise testing.
+- **oldpeak** — ST depression induced by exercise relative to rest. Higher values indicate greater cardiac stress.
+
+**Categorical Variables:**
+
+- **sex** — Patient's sex: Male or Female.
+- **cp** — Chest pain type: typical angina, atypical angina, non-anginal, or asymptomatic.
+- **fbs** — Fasting blood sugar: TRUE if greater than 120 mg/dl, FALSE otherwise.
+- **restecg** — Resting electrocardiographic results: normal, lv hypertrophy, or st-t abnormality.
+- **exang** — Exercise induced angina: TRUE = yes, FALSE = no.
+- **slope** — Slope of the peak exercise ST segment: upsloping, flat, or downsloping.
+- **thal** — Thalassemia blood disorder type: normal, fixed defect, or reversable defect.
+- **dataset** — Source of data collection: Cleveland, Hungary, Switzerland, or VA Long Beach.
+
+---
+
+
+
+# 4. Data Preparation & Cleaning
+
+```{r data-cleaning}
+
+# Drop non-predictor columns and ca (>60% missing)
+heart_data <- heart_data %>%
+  select(-id, -ca)
+
+# Convert target variable to binary (0 = no disease, 1 = disease) and factor
+heart_data$num <- ifelse(heart_data$num > 0, 1, 0)
+heart_data$num <- as.factor(heart_data$num)
+
+# Replace missing values in continuous variables with median
+heart_data <- heart_data %>%
+  mutate(
+    trestbps = ifelse(is.na(trestbps), median(trestbps, na.rm = TRUE), trestbps),
+    chol     = ifelse(is.na(chol),     median(chol,     na.rm = TRUE), chol),
+    thalch   = ifelse(is.na(thalch),   median(thalch,   na.rm = TRUE), thalch),
+    oldpeak  = ifelse(is.na(oldpeak),  median(oldpeak,  na.rm = TRUE), oldpeak)
+  )
+
+
+# Convert categorical variables to factors
+heart_data$sex     <- as.factor(heart_data$sex)
+heart_data$cp      <- as.factor(heart_data$cp)
+heart_data$dataset <- as.factor(heart_data$dataset)
+heart_data$restecg <- as.factor(heart_data$restecg)
+heart_data$slope   <- as.factor(heart_data$slope)
+heart_data$thal    <- as.factor(heart_data$thal)
+heart_data$fbs     <- as.factor(heart_data$fbs)
+heart_data$exang   <- as.factor(heart_data$exang)
+
+# Remove the remaining rows with missing values
+heart_data <- heart_data %>% drop_na()
+
+# Remove rows with zero values for cholesterol
+heart_data <- heart_data %>%
+  filter(chol > 0)
+
+# Removes empty strings
+sapply(heart_data, function(x) sum(x == "", na.rm = TRUE))
+
+heart_data <- heart_data %>%
+  filter(restecg != "",
+         slope   != "",
+         thal    != "")
+
+heart_data <- droplevels(heart_data)
+
+# Check final dimensions
+dim(heart_data)
+
+# Check class distribution
+table(heart_data$num)
+
+```
+
+**Comment:**
+The `id` column was removed as it does not contain any predictive information. The `ca` variable was excluded because more than 60% of its observations were missing, making reliable imputation impractical.
+
+One methodological limitation worth noting concerns the handling of missing data. Median imputation, which provides a more robust estimate than the mean in the presence of potential outliers, was applied to continuous variables as a practical approach. However, in a real clinical setting missing medical measurements are often not missing at random and the absence of a value may itself carry diagnostic information. More sophisticated techniques (like MICE) would be preferred in a production environment. 
+In addition, rows with missing values and empty strings in categorical variables were not imputed and were removed to preserve data integrity. All categorical variables were then converted to factors for later analysis.
+
+The final dataset contains 323 patients, 169 without heart disease and 154 with heart disease.
+
+---
+
+
+
+# 5. Exploratory Data Analysis
+
+The goal of this section is to understand the data before modeling and identify patterns or relationships between clinical variables and heart disease.
+
+## 5.1: Disease Prevalence
+
+````{r disease-rate}
+
+mean(as.numeric(as.character(heart_data$num)))
+
+# Visualization
+ggplot(heart_data, aes(x = num, fill = num)) +
+  geom_bar() +
+  scale_fill_manual(
+    values = c("0" = "green", "1" = "red"),
+    labels = c("0" = "No Disease", "1" = "Disease"),
+    name = "Status"
+  ) +
+  labs(
+    title = "Heart Disease Distribution",
+    x = "Heart Disease Presence",
+    y = "Number of Patients"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+  
+````
+
+**Interpretation:**
+Approximately 47.7% of patients in the dataset suffer from heart disease.
+
+---
+
+## 5.2: Distribution of Continuous Variables
+
+````{r continuous-dist}
+
+continuous_vars <- heart_data %>%
+  select(age, trestbps, chol, thalch, oldpeak)
+
+continuous_long <- continuous_vars %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value")
+
+ggplot(continuous_long, aes(x = Value, fill = Variable)) +
+  geom_histogram(bins = 40, color = "black", show.legend = FALSE) +
+  facet_wrap(~ Variable, scales = "free") +
+  labs(
+    title = "Distribution of Continuous Variables",
+    x = "Value",
+    y = "Count"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+````
+
+**Interpretation:**
+
+ - The average patient in this dataset is in their late 50s, which aligns with the typical age range for cardiovascular risk.  
+ - Cholesterol is normally distributed, centered around 200-250 mg/dl, reflecting a typical clinical population.
+ - Resting blood pressure shows a spiked pattern likely reflecting the tendency of clinical measurements to be recorded at standard rounded intervals.
+ - ST depression is heavily concentrated near zero, with only a small number of patients showing significant cardiac stress during exercise.
+ - Maximum heart rate is normally distributed centered around 150-160 beats per minute, which is a logical value in that age group.  
+ 
+---
+
+## 5.3: Continuous Variables by Disease Status
+
+````{r continuous-vs-target}
+
+heart_long <- heart_data %>%
+  select(num, age, trestbps, chol, thalch, oldpeak) %>%
+  pivot_longer(cols = -num, names_to = "Variable", values_to = "Value")
+
+ggplot(heart_long, aes(x = num, y = Value, fill = num)) +
+  geom_boxplot() +
+  scale_fill_manual(values = c("0" = "green", "1" = "red"),
+                    labels =  c("0" = "No Disease", "1" = "Disease")) +
+  facet_wrap(~ Variable, scales = "free_y") +
+  labs(
+    title = "Continuous Variables by Heart Disease Status",
+    x = "Heart Disease (0 = No, 1 = Yes)",
+    y = "Value",
+    fill = "Status"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+  )
+
+````
+
+**Interpretation:**
+Patients with heart disease tend to be older, have slightly higher cholesterol, higher oldpeak values and lower maximum heart rate compared to those without heart disease. Resting blood pressure shows less clear separation between the two groups.
+
+---
+
+## 5.4: Pearson Correlation Check for the Continuous Variables
+
+````{r correlation}
+
+cor_matrix <- cor(heart_data %>% select(age, trestbps, chol, thalch, oldpeak))
+
+cor_melt <- melt(cor_matrix)
+
+ggplot(cor_melt, aes(Var1, Var2, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white",
+                       midpoint = 0, limit = c(-1, 1),
+                       name = "Correlation") +
+  geom_text(aes(label = round(value, 2)), color = "black", size = 4) +
+  labs(title = "Pearson Correlation Matrix for the Continuous Variables") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+````
+
+**Interpretation:**
+The continuous predictors show relatively weak correlations with each other, suggesting that multicollinearity is unlikely to be a concern in the regression model. The strongest relationship is a moderate negative correlation between age and maximum heart rate, which is clinically expected as heart rate capacity tends to decline with age. In addition, ST depression and maximum heart rate also have a moderate negative correlation, which is also scientifically expected.
+
+---
+
+## 5.5: Categorical Variables vs Disease Status
+
+````{r categorical-vs-target}
+
+cat_vars <- c("sex", "cp", "fbs", "restecg", "exang", "slope", "thal", "dataset")
+
+for (var in cat_vars) {
+  p <- ggplot(heart_data, aes_string(x = var, fill = "num")) +
+    geom_bar(position = "fill") +
+    labs(
+      title = paste("Heart Disease Rate by", var),
+      x = var,
+      y = "Proportion",
+      fill = "Disease"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold"),
+      axis.text.x = element_text(angle = 30, hjust = 1)
+    )
+  print(p)
+}
+
+
+# Check `dataset` variable
+table(heart_data$dataset)
+
+````
+
+**Interpretation:**
+Asymptomatic chest pain, exercise induced angina, and reversable/fixed defect thal types are associated with notably higher disease proportions. Gender also shows a visible difference, with male patients exhibiting higher disease rates.
+
+While disease prevalence appears to differ across collection sites, a closer inspection reveals that Cleveland accounts for more than 90% of the dataset with 301 patients, while Hungary and VA Long Beach contribute only 10 and 12 patients respectively. These sample sizes are too small to draw reliable conclusions about site-level differences. Furthermore, the Switzerland site was entirely removed during data cleaning due to incomplete records. For these reasons, the `dataset` variable will be excluded from the predictive models to avoid introducing noise from statistically unreliable subgroups.
+
+---
+
+
+
+# 6. Statistical Testing
+
+## 6.1: T-Tests for Continuous Variables
+
+The t-test examines whether the mean of a continuous variable differs significantly between patients with and without heart disease. A p-value below 0.05 indicates a statistically significant difference between the two groups.
+
+```{r t-tests}
+
+continuous_vars <- c("age", "trestbps", "chol", "thalch", "oldpeak")
+
+# Store the results
+t_results <- data.frame(
+  Variable = character(),
+  Mean_No_Disease = numeric(),
+  Mean_Disease = numeric(),
+  P_Value = numeric(),
+  Significant = logical(),
+  stringsAsFactors = FALSE
+)
+
+for (var in continuous_vars) {
+  group0 <- heart_data[[var]][heart_data$num == 0]
+  group1 <- heart_data[[var]][heart_data$num == 1]
+  
+  test <- t.test(group0, group1)
+  
+  t_results <- rbind(t_results, data.frame(
+    Variable = var,
+    Mean_No_Disease = round(mean(group0), 2),
+    Mean_Disease = round(mean(group1), 2),
+    P_Value = round(test$p.value, 4),
+    Significant = test$p.value < 0.05
+  ))
+}
+
+print(t_results)
+
+```
+
+**Interpretation:**
+All continuous variables, except cholesterol, differ significantly between groups. 
+ - Maximum heart rate shows the largest practical difference, with disease patients achieving notably lower rates during exercise, reflecting reduced cardiovascular capacity. 
+ - Oldpeak also differs substantially, with disease patients showing higher ST depression values indicating greater cardiac stress. 
+ - Age and resting blood pressure are also significantly higher in disease patients, consistent with established cardiovascular risk factors. 
+ - Cholesterol does not reach statistical significance, suggesting it is a weaker discriminator of heart disease status in this dataset.
+
+---
+
+## 6.2: Chi-Squared Tests for Categorical Variables
+
+Similarly, we perform chi-squared tests to examine the connection of the categorical variables with heart disease. Variables with both a significant p-value and a higher Cramér's V indicate a stronger association.
+
+```{r chi-squared, message=FALSE, warning=FALSE}
+
+categorical_vars <- c("sex", "cp", "fbs", "restecg", "exang", "slope", "thal")
+
+chi_results <- data.frame(
+  Variable = character(),
+  Chi_Square = numeric(),
+  P_Value = numeric(),
+  Cramers_V = numeric(),
+  Significant = logical(),
+  stringsAsFactors = FALSE
+)
+
+for (var in categorical_vars) {
+  tbl <- table(heart_data[[var]], heart_data$num)
+  test <- chisq.test(tbl)
+  cramer_v <- cramerV(tbl)
+  
+  chi_results <- rbind(chi_results, data.frame(
+    Variable = var,
+    Chi_Square = round(as.numeric(test$statistic), 4),
+    P_Value = round(test$p.value, 4),
+    Cramers_V = round(cramer_v, 4),
+    Significant = test$p.value < 0.05
+  ))
+}
+
+print(chi_results)
+
+# Cramer's V - Visualization
+chi_results %>%
+  ggplot(aes(x = reorder(Variable, Cramers_V), y = Cramers_V)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Strength of Association Between Categorical Variables and Heart Disease",
+    x = "Variable",
+    y = "Cramér's V"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 11)
+  )
+
+```
+
+**Interpretation:**
+ - Thalassemia blood disorder type and chest pain type emerge as the strongest predictors with Cramér's V values of 0.55 and 0.53 respectively, indicating strong associations with heart disease. 
+ - Exercise induced angina and slope also show meaningful associations. 
+ - Sex and resting electrocardiographic results show weaker but still significant relationships. 
+ - Fasting blood sugar shows no meaningful association with heart disease in this dataset, with a near-zero chi-square statistic and p-value of 1, suggesting it contributes little predictive value.
+
+---
+
+
+
+# 7. Logistic Regression Model
+
+## 7.1: Train/Test Split
+
+```{r train-test-split}
+
+set.seed(123)
+
+train_index <- createDataPartition(
+  heart_data$num,
+  p = 0.7,
+  list = FALSE
+)
+
+train_data <- heart_data[train_index, ]
+test_data  <- heart_data[-train_index, ]
+
+```
+
+**Comment:**
+The dataset is split into 70% training and 30% test sets using stratified sampling to preserve the class distribution across both sets.
+
+---
+
+## 7.2: Fit Logistic Regression
+
+All available predictors are included in the logistic regression model.
+
+```{r logistic-model}
+
+log_model <- glm(
+  num ~ age + sex + cp + trestbps + chol + fbs + restecg +
+        thalch + exang + oldpeak + slope + thal,
+  data = train_data,
+  family = binomial
+)
+
+summary(log_model)
+
+```
+
+**Interpretation:**
+The logistic regression model shows stable coefficient estimates with no signs of separation issues, as confirmed by the normal Fisher scoring iterations of 6. The reduction in deviance from 314 to 170 indicates that the predictors collectively explain a substantial portion of the variance in heart disease status.
+
+ - Oldpeak is the strongest continuous predictor, with higher ST depression values significantly increasing the odds of heart disease. 
+ - Non-anginal and typical angina chest pain types show significantly lower odds of disease compared to asymptomatic chest pain, consistent with the statistical testing results. 
+ - Resting blood pressure and normal resting ECG also reach significance. 
+ - Several variables including age, sex, and cholesterol do not reach individual significance in the logistic model.
+
+---
+
+## 7.3: Odds Ratios
+
+```{r odds-ratios}
+
+round(exp(coef(log_model)), 4)
+
+```
+
+**Interpretation:**
+Several variables including sex, fasting blood sugar and slope  did not reach statistical significance individually, and their odds ratios should therefore be interpreted with caution.
+
+1) Key Drivers of Heart Disease
+
+ - Oldpeak shows the strongest effect among continuous predictors, with each unit increase multiplying disease odds by 2.20.
+ - Non-anginal and typical angina chest pain types show dramatically lower odds of disease compared to asymptomatic chest pain, with odds ratios of 0.16 and 0.15 respectively, confirming that asymptomatic chest pain is by far the most dangerous type. 
+ - Normal resting ECG reduces odds by approximately 65% compared to lv hypertrophy. 
+ - Higher resting blood pressure increases disease odds.
+ 
+2) Secondary Factors
+
+ - Fasting blood sugar above 120 mg/dl increases odds by 1.63.
+ - Exercise induced angina increases odds by 1.61. 
+ - Male patients show approximately 1.72 times higher odds of heart disease compared to females.
+ - Normal thal reduces odds by approximately 49% compared to fixed defect.
+ - Flat slope increases odds by 2.31 compared to downsloping.
+ - Reversible thal defect increases odds by 2.62 compared to fixed defect.
+  
+---
+
+## 7.4: VIF Diagnostics
+
+```{r vif}
+
+vif(log_model)
+
+vif_values <- vif(log_model)
+
+vif_df <- data.frame(
+  Variable = rownames(vif_values),
+  VIF = vif_values[, "GVIF^(1/(2*Df))"]
+)
+
+ggplot(vif_df, aes(x = reorder(Variable, VIF), y = VIF)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 5, linetype = "dashed", color = "red") +
+  coord_flip() +
+  labs(
+    title = "Variance Inflation Factor (VIF) for Logistic Regression Predictors",
+    x = "Predictor",
+    y = "Adjusted VIF"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 11)
+  )
+
+```
+
+**Interpretation:**
+All VIF values are well below the threshold of 5, indicating that multicollinearity is not a concern and that the coefficient estimates are stable and reliable.
+
+---
+
+
+
+# 8. Decision Tree Model
+
+The decision tree provides an interpretable visual representation of the classification rules learned from the data. Each node shows the predicted class, the probability of disease, and the percentage of patients reaching that node. The tree automatically selects the most informative splits based on the predictors.
+
+## 8.1: Fit & Visualize Decision Tree
+
+```{r decision-tree}
+
+set.seed(123)
+
+tree_model <- rpart(
+  num ~ age + sex + cp + trestbps + chol + fbs + restecg +
+        thalch + exang + oldpeak + slope + thal,
+  data = train_data,
+  method = "class"
+)
+
+# Visualization
+rpart.plot(
+  tree_model,
+  type = 4,
+  extra = 104,
+  main = "Heart Disease Decision Tree",
+  box.palette = c("lightblue", "tomato")
+)
+
+```
+
+**Interpretation:**
+The first and most important split is based on thal — patients with normal thal are directed left, where 78% have no disease, while patients with fixed or reversable defects are directed right, where 74% have disease. This single split alone provides strong initial separation between the two groups.
+
+For patients with normal thal, the second split examines maximum heart rate. Those achieving 137 or above during exercise are classified with only 14% disease probability, reflecting good cardiovascular capacity. For those with normal thal but lower maximum heart rate, age becomes relevant — younger patients under 56 show very low disease risk, while older patients are examined further using resting blood pressure and chest pain type.
+
+For patients with thal defects, the second split examines chest pain type. Those with non-asymptomatic chest pain show a more moderate disease probability of 45%, and are further separated by maximum heart rate — patients achieving above 151 beats per minute show lower risk despite having a thal defect. Patients with thal defects and asymptomatic chest pain show the highest disease probability in the entire tree at 74%, confirming that the combination of a thal defect and absence of chest pain symptoms represents the highest risk profile.
+
+---
+
+## 8.2: Feature Importance
+
+```{r tree-importance}
+
+tree_importance <- tree_model$variable.importance
+
+tree_imp_df <- data.frame(
+  Variable = names(tree_importance),
+  Importance = as.numeric(tree_importance)
+)
+
+ggplot(tree_imp_df, aes(x = reorder(Variable, Importance), y = Importance)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Decision Tree - Variable Importance",
+    x = "Predictor",
+    y = "Importance"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 12)
+  )
+
+```
+
+**Interpretation:**
+Thal emerges as the most important predictor, consistent with its position as the root node of the decision tree. Chest pain type and maximum heart rate follow closely as the second and third most important variables. Exercise induced angina and oldpeak form a secondary tier of meaningful predictors. Sex, resting blood pressure and age contribute modestly, while cholesterol, slope and restecg show negligible importance. Notably fasting blood sugar contributes zero importance, confirming the finding from the chi-squared analysis that it has no meaningful association with heart disease in this dataset.
+
+---
+
+
+
+# 9. Random Forest Model
+
+## 9.1: Fit Random Forest
+
+```{r random-forest}
+
+set.seed(123)
+
+rf_model <- randomForest(
+  num ~ age + sex + cp + trestbps + chol + fbs + restecg +
+        thalch + exang + oldpeak + slope + thal,
+  data = train_data,
+  importance = TRUE,
+  ntree = 500
+)
+
+```
+
+---
+
+## 9.2: Feature Importance
+
+The random forest importance plot ranks predictors by their average contribution to reducing node impurity across all 500 trees. 
+
+Mean Decrease Accuracy measures how much model accuracy drops when a variable is randomly shuffled, reflecting its overall contribution to correct predictions. 
+Mean Decrease Gini measures how much each variable improves the purity of splits across all 500 trees. Variables with higher Mean Decrease Gini values are more consistently influential across the ensemble, making this a more robust importance measure than the single decision tree.
+
+```{r rf-importance}
+
+varImpPlot(rf_model,
+           main = "Random Forest - Variable Importance")
+
+rf_imp <- importance(rf_model)
+
+rf_imp_df <- data.frame(
+  Variable   = rownames(rf_imp),
+  MeanDecreaseGini = rf_imp[, "MeanDecreaseGini"]
+)
+
+ggplot(rf_imp_df, aes(x = reorder(Variable, MeanDecreaseGini), y = MeanDecreaseGini)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Random Forest - Variable Importance (Mean Decrease Gini)",
+    x = "Predictor",
+    y = "Mean Decrease Gini"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 11)
+  )
+
+```
+
+**Interpretation:**
+Maximum heart rate emerges as the most important predictor across the ensemble, followed closely by oldpeak and thal. This suggests that while thal provides the cleanest single split, maximum heart rate and ST depression contribute more consistently across all 500 trees when combined with other variables. Chest pain type remains strongly important in fourth place. Cholesterol rises in importance compared to the decision tree and logistic regression, suggesting it has a more complex non-linear relationship with heart disease that the ensemble captures better than a single model. Fasting blood sugar remains the least informative predictor across all models.
+
+---
+
+
+
+# 10. Model Evaluation
+
+## 10.1: Predictions
+
+```{r predictions}
+
+# Logistic Regression
+log_prob  <- predict(log_model, newdata = test_data, type = "response")
+log_pred  <- as.factor(ifelse(log_prob > 0.5, 1, 0))
+
+# Decision Tree
+tree_pred <- predict(tree_model, newdata = test_data, type = "class")
+tree_prob <- predict(tree_model, newdata = test_data, type = "prob")[, 2]
+
+# Random Forest
+rf_pred   <- predict(rf_model, newdata = test_data)
+rf_prob   <- predict(rf_model, newdata = test_data, type = "prob")[, 2]
+
+```
+
+---
+
+## 10.2: Confusion Matrices
+
+```{r confusion-matrices}
+
+# Logistic Regression
+cat("Logistic Regression:\n")
+confusionMatrix(log_pred, test_data$num, positive = "1")
+
+# Decision Tree
+cat("Decision Tree:\n")
+confusionMatrix(tree_pred, test_data$num, positive = "1")
+
+# Random Forest
+cat("Random Forest:\n")
+confusionMatrix(rf_pred, test_data$num, positive = "1")
+
+```
+
+---
+
+## 10.3: ROC Curves and AUC
+
+```{r roc-curves}
+
+roc_log  <- roc(test_data$num, log_prob)
+roc_tree <- roc(test_data$num, tree_prob)
+roc_rf   <- roc(test_data$num, rf_prob)
+
+# Plot all three on the same graph
+plot(roc_log,  col = "steelblue",  lwd = 2, main = "ROC Curves - Model Comparison")
+plot(roc_tree, col = "tomato",     lwd = 2, add = TRUE)
+plot(roc_rf,   col = "darkgreen",  lwd = 2, add = TRUE)
+
+legend("bottomright",
+       legend = c(
+         paste("Logistic Regression AUC =", round(auc(roc_log), 3)),
+         paste("Decision Tree AUC =",       round(auc(roc_tree), 3)),
+         paste("Random Forest AUC =",       round(auc(roc_rf), 3))
+       ),
+       col = c("steelblue", "tomato", "darkgreen"),
+       lwd = 2)
+
+```
+
+---
+
+## 10.4: Model Comparison Table
+
+```{r comparison-table}
+
+get_metrics <- function(cm) {
+  acc       <- cm$overall["Accuracy"]
+  precision <- cm$byClass["Precision"]
+  recall    <- cm$byClass["Recall"]
+  f1        <- cm$byClass["F1"]
+  return(c(acc, precision, recall, f1))
+}
+
+cm_log  <- confusionMatrix(log_pred,  test_data$num, positive = "1")
+cm_tree <- confusionMatrix(tree_pred, test_data$num, positive = "1")
+cm_rf   <- confusionMatrix(rf_pred,   test_data$num, positive = "1")
+
+comparison_table <- data.frame(
+  Model     = c("Logistic Regression", "Decision Tree", "Random Forest"),
+  Accuracy  = round(c(cm_log$overall["Accuracy"],
+                      cm_tree$overall["Accuracy"],
+                      cm_rf$overall["Accuracy"]), 4),
+  Precision = round(c(cm_log$byClass["Precision"],
+                      cm_tree$byClass["Precision"],
+                      cm_rf$byClass["Precision"]), 4),
+  Recall    = round(c(cm_log$byClass["Recall"],
+                      cm_tree$byClass["Recall"],
+                      cm_rf$byClass["Recall"]), 4),
+  F1        = round(c(cm_log$byClass["F1"],
+                      cm_tree$byClass["F1"],
+                      cm_rf$byClass["F1"]), 4),
+  AUC       = round(c(auc(roc_log),
+                      auc(roc_tree),
+                      auc(roc_rf)), 4)
+)
+
+print(comparison_table)
+
+```
+
+**Interpretation:**
+ - Logistic regression achieves the strongest overall performance with an accuracy of 84.4%, precision of 89.7% and AUC of 0.899, demonstrating that the linear model captures the underlying patterns in this dataset very effectively. 
+ - Random forest performs competitively with an accuracy of 81.3% and AUC of 0.879, offering a good balance between precision and recall. 
+ - The decision tree achieves the highest recall of 84.8%, meaning it correctly identifies the largest proportion of true disease cases which is particularly valuable in a clinical screening context where missing a disease case carries serious consequences. However this comes at the cost of lower precision, meaning it also generates more false positives than the other two models. 
+ 
+Overall all three models perform substantially above random chance, and the consistent ranking of logistic regression as the top performer reinforces that the relationships between the identified risk factors and heart disease are well captured by a linear interpretable model.
+
+---
+
+
+
+# 11. Key Insights
+
+Based on the exploratory analysis, statistical testing, and predictive modeling, several important factors associated with heart disease were identified.
+
+- **Thal and chest pain type are the strongest predictors** of heart disease. Thal emerges as the dominant variable in both the decision tree and random forest, while chest pain type is consistently important across all three models. Asymptomatic chest pain combined with a thal defect represents the highest risk profile identified in this dataset, as patients may not recognize their own symptoms despite significant underlying risk.
+
+- **Maximum heart rate and oldpeak are consistently influential** across all models. Patients with heart disease tend to achieve lower maximum heart rates and show higher ST depression values, reflecting reduced cardiovascular capacity.
+
+- **Resting blood pressure and normal resting ECG reach statistical significance** in the logistic regression, with higher blood pressure increasing disease odds and normal ECG acting as a protective factor compared to lv hypertrophy.
+
+- **Demographic variables show limited predictive power.** While male patients show higher disease rates, behavioral and physiological measurements are more informative than basic demographics alone.
+
+- **Fasting blood sugar shows no meaningful association** with heart disease across any analysis — chi-squared, decision tree, and random forest all consistently rank it last or near last, making it the clearest non-predictor in this dataset.
+
+- **Logistic regression outperformed more complex models**, achieving the highest AUC of 0.891 and accuracy of 80.6%. This suggests that the relationships between predictors and heart disease in this dataset are largely linear and well captured by a simpler interpretable model.
+
+- **The decision tree achieved the highest recall** of 84.8%, correctly identifying the largest proportion of true disease cases. In a clinical screening context this is particularly valuable as missing a disease case carries more serious consequences than a false alarm.
+
+---
+
+
+
+# 12. Conclusion and Business Implications
+
+This analysis applied statistical inference and machine learning techniques to identify key risk factors associated with heart disease and to develop predictive models capable of distinguishing between patients with and without the condition. Three classification models were built and evaluated across a comprehensive set of performance metrics.
+
+The results consistently identify thalassemia blood disorder type, chest pain type, maximum heart rate and oldpeak as the most influential predictors of heart disease. These findings were confirmed across exploratory analysis, hypothesis testing and all three modeling approaches, lending strong credibility to the conclusions. Fasting blood sugar emerged as the clearest non-predictor, showing no meaningful association with heart disease across any method.
+
+Among the three models evaluated, logistic regression achieved the highest overall performance with an AUC of 0.899 and accuracy of 84.4%, demonstrating that an interpretable linear model can compete effectively with more complex approaches on structured medical data. The decision tree, while slightly lower in overall accuracy, achieved the highest recall of 84.8% and offers the additional advantage of visual interpretability, making it particularly suitable for communicating risk factors to a non-technical clinical audience.
+
+From a clinical perspective, the findings suggest that screening programs could prioritize patients presenting with thalassemia defects, asymptomatic chest pain, reduced exercise capacity or elevated ST depression, as these characteristics are most strongly associated with disease presence. The strong performance of logistic regression also means that individual patient risk scores could be generated using a transparent and explainable model, which is increasingly important in regulated healthcare environments where model decisions must be justifiable.
+0
+Several limitations of this analysis should be acknowledged. The dataset was reduced substantially during cleaning, from 920 to 323 patients, primarily due to missing and incomplete records in the slope, thal and restecg variables. This limits the statistical power of the analysis and may affect the generalizability of the findings. Additionally, median imputation was applied to continuous variables as a practical approach, however in a real clinical setting missing measurements are often not missing at random and more sophisticated imputation techniques such as MICE would be warranted. Finally, the dataset is heavily dominated by the Cleveland cohort, which accounts for 93% of the remaining records, meaning the findings may not generalize equally well to other patient populations.
+
+Overall, this analysis demonstrates how combining statistical testing with multiple machine learning models and rigorous evaluation can produce reliable and actionable insights from clinical data, supporting more informed and targeted approaches to heart disease detection and prevention.
+
+---
