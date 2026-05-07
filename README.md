@@ -4,7 +4,7 @@
 
 Interactive report with full model results, visualizations, and evaluation:
 
-[Click here to view the HTML report](heart_disease.html)
+[Click here to view the HTML report](outputs/heart_disease.html)
 
 ---
 
